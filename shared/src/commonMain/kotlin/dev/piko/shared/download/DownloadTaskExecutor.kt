@@ -22,6 +22,8 @@ import dev.piko.shared.media.TRANSCODE_GONE_MESSAGE
 import dev.piko.shared.media.cache.PersistentFileStore
 import dev.piko.shared.media.cache.PikoFileCachePool
 import dev.piko.shared.notice.PikoErrorMapper
+import dev.piko.shared.util.PikoLock
+import dev.piko.shared.util.withPikoLock
 import io.github.nihildigit.pikpak.BandwidthLimiter
 import io.github.nihildigit.pikpak.StreamRole
 import kotlin.jvm.JvmMultifileClass
@@ -71,8 +73,37 @@ internal class DownloadTaskExecutor(
     /** 自动重试的次数与「本轮起点 + 退避时长」（进程内状态；重启后归零，靠续传不受影响）。 */
     private val retryAttempts = mutableMapOf<String, Int>()
     private val retryDeadlines = mutableMapOf<String, Pair<TimeMark, Long>>()
+    /**
+     * 每次启动分配单调递增的代际号：暂停后立刻继续时，旧取消协程收尾写回的状态
+     * 必须被丢弃，否则会把新一轮的 DOWNLOADING/PENDING 覆盖回 PAUSED/FAILED。
+     * 自动重试会频繁重启任务，这个竞态比没有重试时更容易触发。
+     */
+    private val attemptLock = PikoLock()
+    private var nextAttemptId = 0L
+    private val activeAttempts = HashMap<String, Long>()
+    /** 取消前钩子（测试用）：在锁内确认代际后、写回 PAUSED 之前执行。 */
+    internal var beforeCancellationPublish: (suspend (taskId: String, attemptId: Long) -> Unit)? = null
     @kotlin.concurrent.Volatile
     private var maxParallel: Int = DownloadConcurrencyDefaults.sanitize(preferences.currentSnapshot.maxConcurrentDownloads)
+
+    private fun isAttemptCurrent(taskId: String, attemptId: Long): Boolean =
+        withPikoLock(attemptLock) { activeAttempts[taskId] == attemptId }
+
+    private fun updateTaskForAttempt(
+        taskId: String,
+        attemptId: Long,
+        transform: (DownloadTask) -> DownloadTask,
+    ): Boolean {
+        var updated = false
+        withPikoLock(attemptLock) {
+            if (activeAttempts[taskId] != attemptId) return false
+            store.updateTask(taskId) { current ->
+                updated = true
+                transform(current)
+            }
+        }
+        return updated
+    }
 
     fun isJobActive(taskId: String): Boolean = jobs.value[taskId]?.isActive == true
 
@@ -124,7 +155,7 @@ internal class DownloadTaskExecutor(
             clientProvider.currentClient.map { it?.account }.distinctUntilChanged().collect {
                 store.awaitRestoreCompleted()
                 val currentTasks = store.tasks.value.values
-                val runningTasks = currentTasks.count { task -> task.taskId in jobs.value && !store.belongsToCurrent(task) }
+                val runningTasks = currentTasks.count { task -> isJobActive(task.taskId) && !store.belongsToCurrent(task) }
                 val foreignBatches = currentTasks
                     .filter { (it.status == DownloadStatus.PENDING || it.status == DownloadStatus.DOWNLOADING) && !store.belongsToCurrent(it) }
                     .mapNotNull { it.batch?.id }
@@ -140,7 +171,7 @@ internal class DownloadTaskExecutor(
                     )
                 }
                 foreignBatches.forEach { pauseBatchInternal(it, log = false) }
-                store.tasks.value.values.filter { task -> task.taskId in jobs.value && !store.belongsToCurrent(task) }
+                store.tasks.value.values.filter { task -> isJobActive(task.taskId) && !store.belongsToCurrent(task) }
                     .forEach { task -> pauseDownloadInternal(task.taskId, log = false) }
                 store.resumeListings(::isJobActive, ::pumpQueue)
                 resumeInterruptedTasks()
@@ -283,7 +314,7 @@ internal class DownloadTaskExecutor(
      * 回到排队，等退避时间到了自动再试，块缓存里已经落盘的部分会跳过。
      * 超过 [MAX_DOWNLOAD_RETRIES] 次才返回 null，交给调用方按失败收尾。
      */
-    private suspend fun scheduleAutoRetry(taskId: String, error: Throwable): RetryPlan? {
+    private suspend fun scheduleAutoRetry(taskId: String, attemptId: Long, error: Throwable): RetryPlan? {
         val reactivating = PikoErrorMapper.isReactivating(error)
         val plan = queueLock.withLock {
             val attempt = (retryAttempts[taskId] ?: 0) + 1
@@ -298,12 +329,18 @@ internal class DownloadTaskExecutor(
             retryDeadlines[taskId] = TimeSource.Monotonic.markNow() to waitMs
             // 提示要和退避起点在同一把锁内写入：pumpQueue 把「提示为空」当作手动重试，
             // 若先放出锁再写提示，中间被调度一次就会绕过退避。
-            store.updateTask(taskId) {
+            // 同时按代际号校验：已被新一轮取代的尝试不能再把状态写回 PENDING。
+            val published = updateTaskForAttempt(taskId, attemptId) {
                 it.copy(
                     status = DownloadStatus.PENDING,
                     speedBytesPerSec = 0L,
                     errorMessage = retryHint(plan),
                 )
+            }
+            if (!published) {
+                retryAttempts.remove(taskId)
+                retryDeadlines.remove(taskId)
+                return@withLock null
             }
             plan
         } ?: return null
@@ -360,13 +397,14 @@ internal class DownloadTaskExecutor(
         val waitSeconds: Long get() = (waitMs / 1000).coerceAtLeast(1)
     }
 
-    /** 所有批次与单文件共用并发上限 [maxParallel]，各组轮流获得位置，取消中的任务收尾后才腾出位置。 */
+    /** 所有批次与单文件共用并发上限 [maxParallel]，各组轮流获得位置；已取消但仍在收尾的协程不占并发槽位。 */
     fun pumpQueue() {
         scope.launch {
             queueLock.withLock {
-                var slots = (maxParallel - jobs.value.size).coerceAtLeast(0)
+                val activeCount = jobs.value.values.count { it.isActive }
+                var slots = (maxParallel - activeCount).coerceAtLeast(0)
                 val pending = store.tasks.value.values.filter {
-                    it.status == DownloadStatus.PENDING && store.belongsToCurrent(it) && it.taskId !in jobs.value
+                    it.status == DownloadStatus.PENDING && store.belongsToCurrent(it) && !isJobActive(it.taskId)
                 }.filter { task ->
                     // 自动重试的退避期没到就继续等；用户手动重试/恢复会清掉 errorMessage，立即放行
                     val (mark, waitMs) = retryDeadlines[task.taskId] ?: return@filter true
@@ -382,14 +420,24 @@ internal class DownloadTaskExecutor(
                     val next = pending.getValue(key).removeAt(0)
                     if (pending.getValue(key).isEmpty()) pending.remove(key)
                     lastGroup = key
-                    var claimed = false
-                    store.updateTask(next.taskId) {
-                        claimed = it.status == DownloadStatus.PENDING && store.belongsToCurrent(it)
-                        // 重新开跑就把上一轮的重试提示清掉，避免「下载中」还挂着「稍后自动重试」
-                        if (claimed) it.copy(status = DownloadStatus.DOWNLOADING, errorMessage = null) else it
+                    var claimedTask: DownloadTask? = null
+                    var claimedAttemptId = 0L
+                    withPikoLock(attemptLock) {
+                        store.updateTask(next.taskId) { current ->
+                            if (current.status == DownloadStatus.PENDING && store.belongsToCurrent(current) && !isJobActive(next.taskId)) {
+                                val nextId = ++nextAttemptId
+                                activeAttempts[next.taskId] = nextId
+                                claimedAttemptId = nextId
+                                // 重新开跑就把上一轮的重试提示清掉，避免「下载中」还挂着「稍后自动重试」
+                                current.copy(status = DownloadStatus.DOWNLOADING, errorMessage = null).also { claimedTask = it }
+                            } else {
+                                current
+                            }
+                        }
                     }
-                    if (claimed) {
-                        launchDownload(next.taskId)
+                    val taskToRun = claimedTask
+                    if (taskToRun != null) {
+                        launchDownload(taskToRun, claimedAttemptId)
                         slots--
                     }
                 }
@@ -427,7 +475,7 @@ internal class DownloadTaskExecutor(
         var orphans = 0
         queueLock.withLock {
             val orphaned = store.tasks.value.values.filter {
-                it.status == DownloadStatus.DOWNLOADING && it.taskId !in jobs.value && store.belongsToCurrent(it)
+                it.status == DownloadStatus.DOWNLOADING && !isJobActive(it.taskId) && store.belongsToCurrent(it)
             }
             if (orphaned.isNotEmpty()) {
                 store.updateTasks { tasks ->
@@ -442,12 +490,12 @@ internal class DownloadTaskExecutor(
         }
         if (orphans > 0) PikoLog.w(DOWNLOAD_LOG_TAG, "队列自愈：$orphans 个没有协程的下载中任务重新排队")
         val pending = store.tasks.value.values.count { it.status == DownloadStatus.PENDING && store.belongsToCurrent(it) }
-        if (pending > 0 && jobs.value.size < maxParallel) pumpQueue()
+        if (pending > 0 && jobs.value.values.count { it.isActive } < maxParallel) pumpQueue()
     }
 
     private suspend fun rebalanceConcurrency(limit: Int) {
         val toRequeue = queueLock.withLock {
-            val activeIds = jobs.value.keys
+            val activeIds = jobs.value.filterValues { it.isActive }.keys
             val excess = activeIds.size - limit
             if (excess <= 0) return@withLock emptyList()
             val candidates = store.tasks.value.values
@@ -456,10 +504,16 @@ internal class DownloadTaskExecutor(
                 .take(excess)
                 .map { it.taskId }
             if (candidates.isNotEmpty()) {
-                store.updateTasks { tasks ->
-                    tasks + candidates.mapNotNull { id ->
-                        tasks[id]?.takeIf { it.status == DownloadStatus.DOWNLOADING }?.let {
-                            id to it.copy(status = DownloadStatus.PENDING, speedBytesPerSec = 0L)
+                withPikoLock(attemptLock) {
+                    // 退回排队的任务换一个代际号，旧协程随后被取消，收尾时不能再写回状态
+                    for (id in candidates) {
+                        activeAttempts[id] = ++nextAttemptId
+                    }
+                    store.updateTasks { tasks ->
+                        tasks + candidates.mapNotNull { id ->
+                            tasks[id]?.takeIf { it.status == DownloadStatus.DOWNLOADING }?.let {
+                                id to it.copy(status = DownloadStatus.PENDING, speedBytesPerSec = 0L)
+                            }
                         }
                     }
                 }
@@ -474,49 +528,64 @@ internal class DownloadTaskExecutor(
     }
 
     fun startDownload(taskId: String) {
-        val task = store.tasks.value[taskId] ?: return
-        if (jobs.value[taskId]?.isActive == true) return
-        if (!store.belongsToCurrent(task)) {
-            store.updateTask(taskId) { it.copy(status = DownloadStatus.PAUSED, errorMessage = null) }
-            return
+        val shouldPump = withPikoLock(attemptLock) {
+            val task = store.tasks.value[taskId] ?: return
+            if (isJobActive(taskId)) return
+            activeAttempts[taskId] = ++nextAttemptId
+            if (!store.belongsToCurrent(task)) {
+                store.updateTask(taskId) { it.copy(status = DownloadStatus.PAUSED, errorMessage = null) }
+                false
+            } else {
+                store.updateTask(taskId) { it.copy(status = DownloadStatus.PENDING, errorMessage = null) }
+                true
+            }
         }
-        store.updateTask(taskId) { it.copy(status = DownloadStatus.PENDING, errorMessage = null) }
-        pumpQueue()
+        if (shouldPump) pumpQueue()
     }
 
     fun pauseBatchInternal(batchId: String, log: Boolean) {
         val ids = store.batchTaskIds(batchId)
         val batch = ids.firstNotNullOfOrNull { store.tasks.value[it]?.batch }
         var pausedCount = 0
+        var pausedJobs = emptyList<Job>()
         store.clearInterruptedTasks(ids.toSet())
-        store.updateTasks { tasks ->
-            pausedCount = 0
-            tasks + ids.mapNotNull { id ->
-                tasks[id]?.takeIf { it.status == DownloadStatus.PENDING || it.status == DownloadStatus.DOWNLOADING }
-                    ?.let {
-                        pausedCount++
-                        id to it.copy(status = DownloadStatus.PAUSED, speedBytesPerSec = 0L)
-                    }
+        withPikoLock(attemptLock) {
+            store.updateTasks { tasks ->
+                pausedCount = 0
+                tasks + ids.mapNotNull { id ->
+                    tasks[id]?.takeIf { it.status == DownloadStatus.PENDING || it.status == DownloadStatus.DOWNLOADING }
+                        ?.let {
+                            pausedCount++
+                            // 换代际号：取消中的旧协程收尾时不得把 PAUSED 覆盖成别的状态
+                            activeAttempts[id] = ++nextAttemptId
+                            id to it.copy(status = DownloadStatus.PAUSED, speedBytesPerSec = 0L)
+                        }
+                }
             }
+            pausedJobs = ids.mapNotNull { jobs.value[it] }
         }
-        ids.forEach { id -> jobs.value[id]?.cancel() }
+        pausedJobs.forEach { it.cancel() }
         if (log && pausedCount > 0) {
             PikoLog.i(DOWNLOAD_LOG_TAG, "Paused download batch: batch=$batchId, ${logFolder(batch?.sourceFolderId)}, paused=$pausedCount")
         }
+        pumpQueue()
     }
 
     fun resumeBatch(batchId: String) {
         val ids = store.batchTaskIds(batchId)
         val batch = ids.firstNotNullOfOrNull { store.tasks.value[it]?.batch }
         var resumedCount = 0
-        store.updateTasks { tasks ->
-            resumedCount = 0
-            tasks + ids.mapNotNull { id ->
-                tasks[id]?.takeIf { (it.status == DownloadStatus.PAUSED || it.status == DownloadStatus.FAILED) && store.belongsToCurrent(it) }
-                    ?.let {
-                        resumedCount++
-                        id to it.copy(status = DownloadStatus.PENDING, errorMessage = null)
-                    }
+        withPikoLock(attemptLock) {
+            store.updateTasks { tasks ->
+                resumedCount = 0
+                tasks + ids.mapNotNull { id ->
+                    tasks[id]?.takeIf { (it.status == DownloadStatus.PAUSED || it.status == DownloadStatus.FAILED) && store.belongsToCurrent(it) }
+                        ?.let {
+                            resumedCount++
+                            activeAttempts[id] = ++nextAttemptId
+                            id to it.copy(status = DownloadStatus.PENDING, errorMessage = null)
+                        }
+                }
             }
         }
         if (resumedCount > 0) {
@@ -557,20 +626,42 @@ internal class DownloadTaskExecutor(
             }
             PikoLog.d(DOWNLOAD_LOG_TAG, "Paused download: task=${logDownloadTask(taskId)}, ${logFile(current.fileId, current.fileName)}, $progressDetail")
         }
-        jobs.value[taskId]?.cancel()
-        store.updateTask(taskId) { it.copy(status = DownloadStatus.PAUSED, speedBytesPerSec = 0L) }
+        val pausedJob = withPikoLock(attemptLock) {
+            store.updateTask(taskId) {
+                if (it.status == DownloadStatus.PENDING || it.status == DownloadStatus.DOWNLOADING) {
+                    activeAttempts[taskId] = ++nextAttemptId
+                    it.copy(status = DownloadStatus.PAUSED, speedBytesPerSec = 0L)
+                } else {
+                    it
+                }
+            }
+            jobs.value[taskId]
+        }
+        pausedJob?.cancel()
+        pumpQueue()
     }
 
     fun pauseAll() {
         store.clearAllInterruptedTasks()
-        val ids = store.tasks.value.values
-            .filter { it.status == DownloadStatus.PENDING || it.status == DownloadStatus.DOWNLOADING }
-            .map { it.taskId }
-        if (ids.isNotEmpty()) PikoLog.i(DOWNLOAD_LOG_TAG, "Paused all active downloads: count=${ids.size}")
-        store.updateTasks { tasks ->
-            tasks + ids.mapNotNull { id -> tasks[id]?.let { id to it.copy(status = DownloadStatus.PAUSED, speedBytesPerSec = 0L) } }
+        val ids = ArrayList<String>()
+        val pausedJobs = withPikoLock(attemptLock) {
+            store.updateTasks { tasks ->
+                ids.clear()
+                tasks + tasks.values.mapNotNull { task ->
+                    if (task.status == DownloadStatus.PENDING || task.status == DownloadStatus.DOWNLOADING) {
+                        ids += task.taskId
+                        activeAttempts[task.taskId] = ++nextAttemptId
+                        task.taskId to task.copy(status = DownloadStatus.PAUSED, speedBytesPerSec = 0L)
+                    } else {
+                        null
+                    }
+                }
+            }
+            ids.mapNotNull { jobs.value[it] }
         }
-        ids.forEach { jobs.value[it]?.cancel() }
+        if (ids.isNotEmpty()) PikoLog.i(DOWNLOAD_LOG_TAG, "Paused all active downloads: count=${ids.size}")
+        pausedJobs.forEach { it.cancel() }
+        pumpQueue()
     }
 
     /**
@@ -592,12 +683,19 @@ internal class DownloadTaskExecutor(
 
     fun cancelDownloadInternal(taskId: String, log: Boolean): Job? {
         store.clearInterruptedTask(taskId)
-        val job = jobs.value[taskId]
-        val task = store.removeTask(taskId)
+        val job: Job?
+        val task: DownloadTask?
+        withPikoLock(attemptLock) {
+            activeAttempts.remove(taskId)
+            job = jobs.value[taskId]
+            task = store.removeTask(taskId)
+        }
+        job?.cancel()
         if (task == null) {
-            job?.cancel()
+            pumpQueue()
             return null
         }
+        pumpQueue()
         if (log) {
             PikoLog.d(DOWNLOAD_LOG_TAG, "Cancelled download: task=${logDownloadTask(taskId)}, ${logFile(task.fileId, task.fileName)}, status=${task.status}")
         }
@@ -624,24 +722,24 @@ internal class DownloadTaskExecutor(
         }
     }
 
-    private fun launchDownload(taskId: String) {
-        val task = store.tasks.value[taskId] ?: return
+    private fun launchDownload(task: DownloadTask, attemptId: Long) {
+        val taskId = task.taskId
         if (!store.belongsToCurrent(task)) {
-            store.updateTask(taskId) { it.copy(status = DownloadStatus.PAUSED, errorMessage = null) }
+            updateTaskForAttempt(taskId, attemptId) { it.copy(status = DownloadStatus.PAUSED, errorMessage = null) }
             return
         }
         if (task.isSegment) {
             PikoLog.d(DOWNLOAD_LOG_TAG, "Starting segment extraction: task=${logDownloadTask(taskId)}, ${logFile(task.fileId, task.fileName)}, range=${task.startMs}..${task.endMs}ms")
         }
-        if (task.isSegment) startSegment(task) else launchTracked(taskId) { runDownload(task) }
+        if (task.isSegment) startSegment(task, attemptId) else launchTracked(taskId, attemptId) { runDownload(task, attemptId) }
     }
 
-    private suspend fun runDownload(queued: DownloadTask) {
+    private suspend fun runDownload(queued: DownloadTask, attemptId: Long) {
         var task = queued
         val taskId = task.taskId
         val client = clientProvider.currentClient.value ?: run {
             PikoLog.w(DOWNLOAD_LOG_TAG, "Download failed: not signed in (task=${logDownloadTask(taskId)}, ${logFile(task.fileId, task.fileName)})")
-            store.updateTask(taskId) {
+            updateTaskForAttempt(taskId, attemptId) {
                 it.copy(status = DownloadStatus.FAILED, errorMessage = tr("未登录", "Not signed in", "ログインしていません", "로그인하지 않았습니다", "尚未登入"))
             }
             return
@@ -649,12 +747,12 @@ internal class DownloadTaskExecutor(
         var lease: PikoFileCachePool.Lease? = null
         val started = TimeSource.Monotonic.markNow()
         try {
-            if (task.qualityCap > 0 || task.quality != null) task = chooseQuality(task)
+            if (task.qualityCap > 0 || task.quality != null) task = chooseQuality(task, attemptId)
             // 原画整文件的普通下载交给注入的分段实现：它直接写下载目录里的目标文件，
             // 与下面的 SDK 稀疏暂存是二选一，不会出现两套逻辑同时写同一个文件。
             val direct = directDownloader
             if (direct != null && !task.isSegment && task.mediaId == null && task.totalBytes > 0) {
-                runDirectDownload(task, direct)
+                runDirectDownload(task, direct, attemptId)
                 return
             }
             val isLeased = task.leasedSource || LeasedFile.isLeased(task.fileId)
@@ -695,7 +793,7 @@ internal class DownloadTaskExecutor(
                 status = DownloadStatus.DOWNLOADING,
                 errorMessage = null,
             )
-            store.updateTask(taskId) {
+            val published = updateTaskForAttempt(taskId, attemptId) {
                 it.copy(
                     account = client.account,
                     sparseCache = true,
@@ -704,6 +802,7 @@ internal class DownloadTaskExecutor(
                     errorMessage = null,
                 )
             }
+            if (!published) throw CancellationException("Download attempt superseded")
             val taskStorage = store.storageFor(task)
             if (importLegacyPrefix) {
                 val legacyPath = taskStorage.locate(task.fileName)?.takeUnless { it.startsWith("content:") }
@@ -740,10 +839,24 @@ internal class DownloadTaskExecutor(
                 val exportStarted = TimeSource.Monotonic.markNow()
                 entry.store.flush()
                 val target = taskStorage.downloadTarget(task.fileName)
-                if (task.mediaId == null) entry.store.exportTo(target) else convertTranscode(task, entry.store, target)
+                if (task.mediaId == null) entry.store.exportTo(target) else convertTranscode(task, entry.store, target, attemptId)
                 val destination = taskStorage.commit(task.fileName, target)
                 val exportMs = exportStarted.elapsedNow().inWholeMilliseconds
                 val savedBytes = if (task.mediaId == null) task.totalBytes else taskStorage.existingLength(task.fileName)
+                // 先发布完成状态再释放缓存租约：否则被取代的旧尝试可能把「已完成」覆盖掉
+                val completedPublished = updateTaskForAttempt(taskId, attemptId) {
+                    it.copy(
+                        status = DownloadStatus.COMPLETED,
+                        totalBytes = savedBytes,
+                        downloadedBytes = savedBytes,
+                        speedBytesPerSec = 0L,
+                        destinationPath = destination,
+                        sparseCache = false,
+                        converting = false,
+                        progressFraction = null,
+                    )
+                }
+                if (!completedPublished) throw CancellationException("Download attempt superseded")
                 fileCachePool.complete(lease, taskId)
                 val totalMs = started.elapsedNow().inWholeMilliseconds
                 val fetchedBytes = (task.totalBytes - heldAtStart).coerceAtLeast(0L)
@@ -755,18 +868,6 @@ internal class DownloadTaskExecutor(
                             "streamBytes=${task.totalBytes}, fetchedBytes=$fetchedBytes, networkMs=$networkMs ($netRateSummary), " +
                             "exportMs=$exportMs, totalMs=$totalMs" +
                             (task.quality?.let { ", remuxedQuality=$it, savedBytes=$savedBytes" } ?: ""),
-                    )
-                }
-                store.updateTask(taskId) {
-                    it.copy(
-                        status = DownloadStatus.COMPLETED,
-                        totalBytes = savedBytes,
-                        downloadedBytes = savedBytes,
-                        speedBytesPerSec = 0L,
-                        destinationPath = destination,
-                        sparseCache = false,
-                        converting = false,
-                        progressFraction = null,
                     )
                 }
                 clearRetryState(taskId)
@@ -783,80 +884,94 @@ internal class DownloadTaskExecutor(
             }
         } catch (e: CancellationException) {
             clearRetryState(taskId)
-            store.updateTask(taskId) {
+            beforeCancellationPublish?.let { hook ->
+                withContext(NonCancellable) { hook(taskId, attemptId) }
+            }
+            val held = lease?.entry?.store?.heldBytes?.value
+            val updatedByAttempt = updateTaskForAttempt(taskId, attemptId) {
                 it.copy(
                     status = if (it.status == DownloadStatus.PENDING) it.status else DownloadStatus.PAUSED,
-                    downloadedBytes = lease?.entry?.store?.heldBytes?.value ?: it.downloadedBytes,
+                    downloadedBytes = held ?: it.downloadedBytes,
                     speedBytesPerSec = 0L,
                     converting = false,
                     progressFraction = null,
                 )
             }
+            if (!updatedByAttempt && held != null) {
+                // 已被新一轮取代：只补一下已落盘字节，不碰状态
+                withPikoLock(attemptLock) {
+                    store.updateTask(taskId) {
+                        if (it.status == DownloadStatus.PAUSED && held > it.downloadedBytes) it.copy(downloadedBytes = held) else it
+                    }
+                }
+            }
             throw e
         } catch (e: Throwable) {
-            val stillCurrent = store.tasks.value[taskId]?.let(store::belongsToCurrent) ?: store.belongsToCurrent(task)
-            if (!stillCurrent) {
-                PikoLog.i(
-                    DOWNLOAD_LOG_TAG,
-                    "Download paused after account switch: task=${logDownloadTask(taskId)}, ${logFile(task.fileId, task.fileName)}, " +
-                        "held=${lease?.entry?.store?.heldBytes?.value ?: task.downloadedBytes}/${task.totalBytes} B (${e::class.simpleName})",
-                )
-                store.updateTask(taskId) {
-                    it.copy(
-                        status = DownloadStatus.PAUSED,
-                        speedBytesPerSec = 0L,
-                        downloadedBytes = lease?.entry?.store?.heldBytes?.value ?: it.downloadedBytes,
-                        errorMessage = null,
-                        converting = false,
-                        progressFraction = null,
-                    )
-                }
-            } else {
-                val converting = store.tasks.value[taskId]?.converting == true
-                val heldBytes = lease?.entry?.store?.heldBytes?.value ?: task.downloadedBytes
-                val stage = if (lease == null) "before_cache_lease" else if (converting) "remux" else "transfer"
-                // 冷归档唤醒、BodyStall、直链过期、429/5xx 都是可恢复的：回到排队等下一轮，
-                // 而不是把「云端正在唤醒」这种临时状态显示成失败。
-                val retry = if (!converting && PikoErrorMapper.isRetryableDownloadFailure(e)) {
-                    scheduleAutoRetry(taskId, e)
-                } else {
-                    null
-                }
-                if (retry != null) {
-                    PikoLog.w(
+            if (isAttemptCurrent(taskId, attemptId)) {
+                val stillCurrent = store.tasks.value[taskId]?.let(store::belongsToCurrent) ?: store.belongsToCurrent(task)
+                if (!stillCurrent) {
+                    PikoLog.i(
                         DOWNLOAD_LOG_TAG,
-                        "Download recoverable failure, will retry ${retry.attempt}/$MAX_DOWNLOAD_RETRIES " +
-                            "in ${retry.waitMs}ms: task=${logDownloadTask(taskId)}, ${logFile(task.fileId, task.fileName)}, " +
-                            "held=$heldBytes/${task.totalBytes} B, elapsedMs=${started.elapsedNow().inWholeMilliseconds}, " +
-                            "stage=$stage, reactivating=${retry.reactivating}",
-                        e,
+                        "Download paused after account switch: task=${logDownloadTask(taskId)}, ${logFile(task.fileId, task.fileName)}, " +
+                            "held=${lease?.entry?.store?.heldBytes?.value ?: task.downloadedBytes}/${task.totalBytes} B (${e::class.simpleName})",
                     )
-                    store.updateTask(taskId) {
+                    updateTaskForAttempt(taskId, attemptId) {
                         it.copy(
-                            downloadedBytes = heldBytes,
+                            status = DownloadStatus.PAUSED,
+                            speedBytesPerSec = 0L,
+                            downloadedBytes = lease?.entry?.store?.heldBytes?.value ?: it.downloadedBytes,
+                            errorMessage = null,
                             converting = false,
                             progressFraction = null,
                         )
                     }
                 } else {
-                    clearRetryState(taskId)
-                    PikoLog.w(
-                        DOWNLOAD_LOG_TAG,
-                        "Download failed: task=${logDownloadTask(taskId)}, ${logFile(task.fileId, task.fileName)}, " +
-                            "held=$heldBytes/${task.totalBytes} B, " +
-                            "elapsedMs=${started.elapsedNow().inWholeMilliseconds}, stage=$stage",
-                        e,
-                    )
-                    store.updateTask(taskId) {
-                        it.copy(
-                            status = DownloadStatus.FAILED,
-                            speedBytesPerSec = 0L,
-                            downloadedBytes = heldBytes,
-                            // 失败行要能看出原因（HTTP 状态 / 直链失效 / 空间不足 / 目录不可写），原始堆栈只进日志
-                            errorMessage = PikoErrorMapper.download(e),
-                            converting = false,
-                            progressFraction = null,
+                    val converting = store.tasks.value[taskId]?.converting == true
+                    val heldBytes = lease?.entry?.store?.heldBytes?.value ?: task.downloadedBytes
+                    val stage = if (lease == null) "before_cache_lease" else if (converting) "remux" else "transfer"
+                    // 冷归档唤醒、BodyStall、直链过期、429/5xx 都是可恢复的：回到排队等下一轮，
+                    // 而不是把「云端正在唤醒」这种临时状态显示成失败。
+                    val retry = if (!converting && PikoErrorMapper.isRetryableDownloadFailure(e)) {
+                        scheduleAutoRetry(taskId, attemptId, e)
+                    } else {
+                        null
+                    }
+                    if (retry != null) {
+                        PikoLog.w(
+                            DOWNLOAD_LOG_TAG,
+                            "Download recoverable failure, will retry ${retry.attempt}/$MAX_DOWNLOAD_RETRIES " +
+                                "in ${retry.waitMs}ms: task=${logDownloadTask(taskId)}, ${logFile(task.fileId, task.fileName)}, " +
+                                "held=$heldBytes/${task.totalBytes} B, elapsedMs=${started.elapsedNow().inWholeMilliseconds}, " +
+                                "stage=$stage, reactivating=${retry.reactivating}",
+                            e,
                         )
+                        updateTaskForAttempt(taskId, attemptId) {
+                            it.copy(
+                                downloadedBytes = heldBytes,
+                                converting = false,
+                                progressFraction = null,
+                            )
+                        }
+                    } else {
+                        clearRetryState(taskId)
+                        PikoLog.w(
+                            DOWNLOAD_LOG_TAG,
+                            "Download failed: task=${logDownloadTask(taskId)}, ${logFile(task.fileId, task.fileName)}, " +
+                                "held=$heldBytes/${task.totalBytes} B, " +
+                                "elapsedMs=${started.elapsedNow().inWholeMilliseconds}, stage=$stage",
+                            e,
+                        )
+                        updateTaskForAttempt(taskId, attemptId) {
+                            it.copy(
+                                status = DownloadStatus.FAILED,
+                                speedBytesPerSec = 0L,
+                                downloadedBytes = heldBytes,
+                                // 失败行要能看出原因（HTTP 状态 / 直链失效 / 空间不足 / 目录不可写），原始堆栈只进日志
+                                errorMessage = PikoErrorMapper.download(e),
+                                converting = false,
+                                progressFraction = null,
+                            )
+                        }
                     }
                 }
             }
@@ -882,7 +997,7 @@ internal class DownloadTaskExecutor(
      * 换过下载目录时旧的分段文件不在新目标路径下：此时丢掉续传记录从头下，
      * 宁可慢一点，也不能把「没校验过的字节」当成已下完。
      */
-    private suspend fun runDirectDownload(task: DownloadTask, downloader: PikoDirectDownloader) {
+    private suspend fun runDirectDownload(task: DownloadTask, downloader: PikoDirectDownloader, attemptId: Long) {
         val taskId = task.taskId
         val taskStorage = store.storageFor(task)
         val target = taskStorage.downloadTarget(task.fileName)
@@ -893,9 +1008,12 @@ internal class DownloadTaskExecutor(
             PikoLog.w(DOWNLOAD_LOG_TAG, "分段续传记录找不到对应文件（下载目录可能改过），从头下载：${logFile(task.fileId, task.fileName)}")
         }
         val startBytes = resumable.sumOf { it.length }
-        store.updateTask(taskId) {
-            it.copy(status = DownloadStatus.DOWNLOADING, segmented = true, errorMessage = null,
-                completedRanges = resumable, downloadedBytes = startBytes, speedBytesPerSec = 0L)
+        if (!updateTaskForAttempt(taskId, attemptId) {
+                it.copy(status = DownloadStatus.DOWNLOADING, segmented = true, errorMessage = null,
+                    completedRanges = resumable, downloadedBytes = startBytes, speedBytesPerSec = 0L)
+            }
+        ) {
+            throw CancellationException("Download attempt superseded")
         }
         PikoLog.i(DOWNLOAD_LOG_TAG, "分段下载开始：${logFile(task.fileId, task.fileName)}，${task.totalBytes} 字节，" +
             "已有 $startBytes 字节（${resumable.size} 段），落盘实现=${downloader.name}")
@@ -907,14 +1025,14 @@ internal class DownloadTaskExecutor(
             totalBytes = task.totalBytes,
             completedRanges = resumable,
             onProgress = { progress ->
-                store.updateTask(taskId) { current ->
+                updateTaskForAttempt(taskId, attemptId) { current ->
                     if (current.status == DownloadStatus.COMPLETED) current
                     else current.copy(downloadedBytes = progress.downloadedBytes, speedBytesPerSec = progress.speedBytesPerSec,
                         segments = progress.segments)
                 }
             },
             onCheckpoint = { spans ->
-                store.updateTask(taskId) { current ->
+                updateTaskForAttempt(taskId, attemptId) { current ->
                     if (current.status == DownloadStatus.COMPLETED) current else current.copy(completedRanges = spans)
                 }
             },
@@ -925,18 +1043,18 @@ internal class DownloadTaskExecutor(
         val elapsed = started.elapsedNow().inWholeMilliseconds.coerceAtLeast(1)
         PikoLog.i(DOWNLOAD_LOG_TAG, "分段下载完成：${logFile(task.fileId, task.fileName)}，${task.totalBytes} 字节，" +
             "本次 ${task.totalBytes - startBytes} 字节，历时 $elapsed ms（平均 ${(task.totalBytes - startBytes) * 1000 / elapsed / 1024} KiB/s）")
-        store.updateTask(taskId) {
+        updateTaskForAttempt(taskId, attemptId) {
             it.copy(status = DownloadStatus.COMPLETED, downloadedBytes = it.totalBytes, speedBytesPerSec = 0L,
                 destinationPath = destination, sparseCache = false, segments = null)
         }
     }
 
-    private suspend fun chooseQuality(task: DownloadTask): DownloadTask {
+    private suspend fun chooseQuality(task: DownloadTask, attemptId: Long): DownloadTask {
         val repo = mediaRepository
         if (repo == null) {
             if (task.quality != null && (task.mediaId == null || task.totalBytes <= 0L)) error(TRANSCODE_GONE_MESSAGE)
             val fallback = task.copy(qualityCap = 0)
-            if (task.qualityCap != 0) store.updateTask(task.taskId) { it.copy(qualityCap = 0) }
+            if (task.qualityCap != 0) updateTaskForAttempt(task.taskId, attemptId) { it.copy(qualityCap = 0) }
             PikoLog.d(DOWNLOAD_LOG_TAG, "Media repository unavailable; using existing target for task=${logDownloadTask(task.taskId)}, ${logFile(task.fileId, task.fileName)}")
             return fallback
         }
@@ -967,7 +1085,7 @@ internal class DownloadTaskExecutor(
         } else {
             PikoLog.i(DOWNLOAD_LOG_TAG, "Selected download quality: $detail")
         }
-        store.updateTask(task.taskId) {
+        updateTaskForAttempt(task.taskId, attemptId) {
             it.copy(
                 qualityCap = chosen.qualityCap,
                 quality = chosen.quality,
@@ -982,12 +1100,12 @@ internal class DownloadTaskExecutor(
         return chosen
     }
 
-    private suspend fun chooseSegmentQuality(task: DownloadTask): DownloadTask {
+    private suspend fun chooseSegmentQuality(task: DownloadTask, attemptId: Long): DownloadTask {
         val repo = mediaRepository
         if (repo == null) {
             if (task.quality != null && task.mediaId == null) error(TRANSCODE_GONE_MESSAGE)
             val fallback = task.copy(qualityCap = 0)
-            if (task.qualityCap != 0) store.updateTask(task.taskId) { it.copy(qualityCap = 0) }
+            if (task.qualityCap != 0) updateTaskForAttempt(task.taskId, attemptId) { it.copy(qualityCap = 0) }
             return fallback
         }
         val variant = repo.downloadVariant(task.fileId, task.quality, task.qualityCap).getOrThrow()
@@ -997,11 +1115,11 @@ internal class DownloadTaskExecutor(
             "Selected segment quality: task=${logDownloadTask(task.taskId)}, ${logFile(task.fileId, task.fileName)}, " +
                 "quality=${variant?.name ?: "original"}${if (task.qualityCap > 0) " (cap=${task.qualityCap}p)" else ""}",
         )
-        store.updateTask(task.taskId) { it.copy(qualityCap = 0, quality = variant?.name, mediaId = variant?.mediaId) }
+        updateTaskForAttempt(task.taskId, attemptId) { it.copy(qualityCap = 0, quality = variant?.name, mediaId = variant?.mediaId) }
         return task.copy(qualityCap = 0, quality = variant?.name, mediaId = variant?.mediaId)
     }
 
-    private suspend fun convertTranscode(task: DownloadTask, fileStore: PersistentFileStore, target: String) {
+    private suspend fun convertTranscode(task: DownloadTask, fileStore: PersistentFileStore, target: String, attemptId: Long) {
         val converter = segmentDownloader ?: error(
             tr(
                 "当前平台不支持转封装",
@@ -1011,7 +1129,7 @@ internal class DownloadTaskExecutor(
                 "目前平台不支援轉封裝",
             ),
         )
-        store.updateTask(task.taskId) { it.copy(converting = true, progressFraction = 0f, speedBytesPerSec = 0L) }
+        updateTaskForAttempt(task.taskId, attemptId) { it.copy(converting = true, progressFraction = 0f, speedBytesPerSec = 0L) }
         val started = TimeSource.Monotonic.markNow()
         val logicalOpen = fileStore.logicalSourceFactory()?.let { open -> suspend { open() } }
         converter.remux(
@@ -1022,7 +1140,7 @@ internal class DownloadTaskExecutor(
                 openRandomAccess = logicalOpen,
             ),
         ) { fraction ->
-            store.updateTask(task.taskId) { it.copy(progressFraction = fraction) }
+            updateTaskForAttempt(task.taskId, attemptId) { it.copy(progressFraction = fraction) }
         }.getOrThrow()
         PikoLog.d(DOWNLOAD_LOG_TAG, "Remuxed transcode stream to MP4: task=${logDownloadTask(task.taskId)}, ${logFile(task.fileId, task.fileName)}, elapsedMs=${started.elapsedNow().inWholeMilliseconds}")
     }
@@ -1030,10 +1148,10 @@ internal class DownloadTaskExecutor(
     private fun downloadOrder(size: Long): List<LongRange> =
         if (size > 0L) listOf(0L until size) else emptyList()
 
-    private fun startSegment(task: DownloadTask) {
+    private fun startSegment(task: DownloadTask, attemptId: Long) {
         val extractor = segmentDownloader ?: run {
             PikoLog.w(DOWNLOAD_LOG_TAG, "Segment extraction failed: platform extractor unavailable (task=${logDownloadTask(task.taskId)}, ${logFile(task.fileId, task.fileName)})")
-            store.updateTask(task.taskId) {
+            updateTaskForAttempt(task.taskId, attemptId) {
                 it.copy(
                     status = DownloadStatus.FAILED,
                     errorMessage = tr(
@@ -1047,19 +1165,24 @@ internal class DownloadTaskExecutor(
             }
             return
         }
-        launchTracked(task.taskId) {
+        launchTracked(task.taskId, attemptId) {
             val repo = mediaRepository
-            store.updateTask(task.taskId) { it.copy(status = DownloadStatus.DOWNLOADING, progressFraction = 0f, errorMessage = null) }
+            if (!updateTaskForAttempt(task.taskId, attemptId) {
+                    it.copy(status = DownloadStatus.DOWNLOADING, progressFraction = 0f, errorMessage = null)
+                }
+            ) {
+                return@launchTracked
+            }
             val chosen = try {
-                if (task.qualityCap > 0 || task.quality != null) chooseSegmentQuality(task) else task
+                if (task.qualityCap > 0 || task.quality != null) chooseSegmentQuality(task, attemptId) else task
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
                 PikoLog.w(DOWNLOAD_LOG_TAG, "Failed to select segment quality: task=${logDownloadTask(task.taskId)}, ${logFile(task.fileId, task.fileName)}", e)
-                store.updateTask(task.taskId) { it.copy(status = DownloadStatus.FAILED, errorMessage = e.message) }
+                updateTaskForAttempt(task.taskId, attemptId) { it.copy(status = DownloadStatus.FAILED, errorMessage = e.message) }
                 return@launchTracked
             }
-            store.updateTask(task.taskId) { it.copy(sparseCache = it.sparseCache || repo != null) }
+            updateTaskForAttempt(task.taskId, attemptId) { it.copy(sparseCache = it.sparseCache || repo != null) }
             var cacheSize = chosen.fullFileSize
             val started = TimeSource.Monotonic.markNow()
             extractor.extract(
@@ -1074,28 +1197,19 @@ internal class DownloadTaskExecutor(
                             it.openRandomAccess(task.fileId, retainedBy = task.taskId, mediaId = chosen.mediaId).getOrThrow().also { source ->
                                 if (chosen.mediaId != null && source.size != cacheSize) {
                                     cacheSize = source.size
-                                    store.updateTask(task.taskId) { current -> current.copy(fullFileSize = source.size) }
+                                    updateTaskForAttempt(task.taskId, attemptId) { current -> current.copy(fullFileSize = source.size) }
                                 }
                             }
                         }
                     },
                 ),
             ) { fraction ->
-                store.updateTask(task.taskId) { it.copy(progressFraction = fraction) }
+                updateTaskForAttempt(task.taskId, attemptId) { it.copy(progressFraction = fraction) }
             }.onSuccess { path ->
                 val size = runSuspendCatching { store.storageFor(task).existingLength(task.fileName) }
                     .logFailure(DOWNLOAD_LOG_TAG, "Failed to read extracted segment size: task=${logDownloadTask(task.taskId)}, ${logFile(task.fileId, task.fileName)}")
                     .getOrDefault(0L)
-                PikoLog.i(
-                    DOWNLOAD_LOG_TAG,
-                    "Segment extraction completed: task=${logDownloadTask(task.taskId)}, ${logFile(task.fileId, task.fileName)}, " +
-                        "range=${task.startMs}..${task.endMs}ms, quality=${chosen.quality ?: "original"}, savedBytes=$size, elapsedMs=${started.elapsedNow().inWholeMilliseconds}",
-                )
-                if (repo != null) {
-                    fileCachePool.discard(task.account, task.gcid, cacheSize, task.taskId, chosen.mediaId)
-                    fileCachePool.discardByOwner(task.taskId)
-                }
-                store.updateTask(task.taskId) {
+                val published = updateTaskForAttempt(task.taskId, attemptId) {
                     it.copy(
                         status = DownloadStatus.COMPLETED,
                         destinationPath = path,
@@ -1105,24 +1219,39 @@ internal class DownloadTaskExecutor(
                         sparseCache = false,
                     )
                 }
+                if (published) {
+                    PikoLog.i(
+                        DOWNLOAD_LOG_TAG,
+                        "Segment extraction completed: task=${logDownloadTask(task.taskId)}, ${logFile(task.fileId, task.fileName)}, " +
+                            "range=${task.startMs}..${task.endMs}ms, quality=${chosen.quality ?: "original"}, savedBytes=$size, elapsedMs=${started.elapsedNow().inWholeMilliseconds}",
+                    )
+                    if (repo != null) {
+                        fileCachePool.discard(task.account, task.gcid, cacheSize, task.taskId, chosen.mediaId)
+                        fileCachePool.discardByOwner(task.taskId)
+                    }
+                }
             }.onFailure { error ->
-                PikoLog.w(
-                    DOWNLOAD_LOG_TAG,
-                    "Segment extraction failed: task=${logDownloadTask(task.taskId)}, ${logFile(task.fileId, task.fileName)}, " +
-                        "range=${task.startMs}..${task.endMs}ms, elapsedMs=${started.elapsedNow().inWholeMilliseconds}",
-                    error,
-                )
-                store.updateTask(task.taskId) { it.copy(status = DownloadStatus.FAILED, errorMessage = error.message) }
+                if (error is CancellationException) throw error
+                if (isAttemptCurrent(task.taskId, attemptId)) {
+                    PikoLog.w(
+                        DOWNLOAD_LOG_TAG,
+                        "Segment extraction failed: task=${logDownloadTask(task.taskId)}, ${logFile(task.fileId, task.fileName)}, " +
+                            "range=${task.startMs}..${task.endMs}ms, elapsedMs=${started.elapsedNow().inWholeMilliseconds}",
+                        error,
+                    )
+                    updateTaskForAttempt(task.taskId, attemptId) { it.copy(status = DownloadStatus.FAILED, errorMessage = error.message) }
+                }
             }
         }
     }
 
-    private fun launchTracked(taskId: String, block: suspend () -> Unit) {
+    private fun launchTracked(taskId: String, attemptId: Long, block: suspend () -> Unit) {
         var previous: Job? = null
         val job = scope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
             val self = currentCoroutineContext()[Job]
             try {
                 previous?.join()
+                if (!isAttemptCurrent(taskId, attemptId)) return@launch
                 if (store.tasks.value[taskId]?.status != DownloadStatus.DOWNLOADING) return@launch
                 block()
             } finally {
@@ -1130,16 +1259,23 @@ internal class DownloadTaskExecutor(
                 pumpQueue()
             }
         }
-        var registered = false
-        jobs.update { current ->
-            val existing = current[taskId]
-            if (existing?.isActive == true) {
-                registered = false
-                current
+        val registered = withPikoLock(attemptLock) {
+            if (activeAttempts[taskId] != attemptId) {
+                false
             } else {
-                registered = true
-                previous = existing
-                current + (taskId to job)
+                var ok = false
+                jobs.update { current ->
+                    val existing = current[taskId]
+                    if (existing?.isActive == true) {
+                        ok = false
+                        current
+                    } else {
+                        ok = true
+                        previous = existing
+                        current + (taskId to job)
+                    }
+                }
+                ok
             }
         }
         if (registered) job.start() else job.cancel()

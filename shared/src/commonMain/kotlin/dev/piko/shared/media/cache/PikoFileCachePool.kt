@@ -174,9 +174,8 @@ class PikoFileCachePool(
                         check(old.references == 0) { tr("正在切换账号，请稍后重试", "Switching account. Try again shortly", "アカウントを切り替え中です。しばらくしてから再試行してください", "계정을 전환 중입니다. 잠시 후 다시 시도해 주세요", "正在切換帳號，請稍後重試") }
                     }
                     val path = old?.store?.path ?: pathOf(key)
-                    val alreadyPlaybackMarked = if (old != null) old.playbackCached else hasPlaybackMarker(path)
                     val willRetain = retained || key in paths.value || owners[key]?.isNotEmpty() == true
-                    val willPlaybackCache = retainForPlayback || alreadyPlaybackMarked
+                    val willPlaybackCache = retainForPlayback
                     val durable = willRetain || willPlaybackCache
                     val entry = old ?: run {
                         val store = persistentFileStore(path, key, streamSize, scope, durable = durable)
@@ -222,6 +221,10 @@ class PikoFileCachePool(
                         entry.playbackCached = true
                         entry.store.setDurable(true)
                         touchPlaybackMarkerAccess(path, nowMillis())
+                    } else if (!willRetain) {
+                        // 上次播放留下的 .pplay 标记不能让本次纯下载沿用持久化语义
+                        entry.playbackCached = false
+                        entry.store.setDurable(false)
                     }
                     if (retained) {
                         paths.update { it + (key to entry.store.path) }
