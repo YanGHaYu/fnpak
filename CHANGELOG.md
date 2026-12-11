@@ -2,6 +2,23 @@
 
 本项目从上游 Piko 的 fnOS 服务端分支演化而来。版本号为本 fork 自有编号；**0.7.0 起产品名为 FNPak**（`appname` 从 `piko` 改为 `fnpak`）。
 
+## 0.11.3 — 传输层响应体所有权修复（SDK 3.2.0）
+
+**改进**
+
+- `pikpak-kotlin` 3.0.0 → 3.2.0：携带上游传输层修复，OkHttp 响应体在 Ktor 接管前不再被 guard 提前关闭，未接管即关闭会显式报错而不是静默丢数据；guard 清理顺序由「先 close 再 abort」改为「先 abort 再 close」。该问题与下载中的 `BodyStall`、连接复用异常同属一个区域
+- 本次只升级依赖，未引入 3.1.0 的 AI 字幕接口与 3.2.0 的分享关注接口等未使用能力；服务端代码零改动
+
+**验证**
+
+- `DownloadAttemptGenerationTest`：暂停后立即继续，旧尝试不覆盖新状态，通过
+- 离线验收台 1–7 场景全绿，含暂停/继续、并发切换与可恢复失败自动重试
+- `:server:installDist` 与 fpk 打包通过，产物 class 版本为 Java 21（major 65）
+
+**回滚**
+
+- 若真机出现异常，将 `gradle/libs.versions.toml` 中 `pikpakSdk` 改回 `3.0.0` 即可完全回退，不涉及源码改动
+
 ## 0.11.2 — 下载并发加固（移植上游）
 
 **改进**
